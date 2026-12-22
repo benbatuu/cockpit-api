@@ -1,0 +1,499 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ----------------------------------
+// ENUMS
+// ----------------------------------
+
+enum VehicleType {
+  CAR
+  MOTORCYCLE
+  OTHER
+}
+
+enum EntitlementType {
+  EXTRA_VEHICLE
+  DASHBOARD_SLOT
+}
+
+enum PurchaseProvider {
+  APPLE
+  GOOGLE
+  DEVELOPMENT
+}
+
+enum PurchaseStatus {
+  PENDING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum BillingProductType {
+  CONSUMABLE
+  NON_CONSUMABLE
+  SUBSCRIPTION
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  EXPIRED
+  CANCELED
+  IN_GRACE_PERIOD
+  ON_HOLD
+  PAUSED
+  REVOKED
+}
+
+enum StoreEnvironment {
+  PRODUCTION
+  SANDBOX
+}
+
+enum VehicleImageStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  NOT_FOUND
+}
+
+// ----------------------------------
+// USER
+// ----------------------------------
+
+model User {
+  id              String  @id @default(uuid())
+  email           String  @unique
+  passwordHash    String
+  isEmailVerified Boolean @default(false)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vehicles            Vehicle[]
+  purchases           Purchase[]
+  subscriptions       Subscription[]
+  entitlements        Entitlement[]
+  refreshTokens       RefreshToken[]
+  passwordResetTokens PasswordResetToken[]
+  storeNotifications  StoreNotification[]
+}
+
+// ----------------------------------
+// VEHICLE
+// ----------------------------------
+
+model Vehicle {
+  id            String  @id @default(uuid())
+  userId        String
+  entitlementId String?
+
+  name  String
+  brand String
+  model String
+  year  Int?
+  type  VehicleType @default(CAR)
+
+  imageUrl String?
+
+  // Optional vehicle catalog relationship.
+  // Nullable to preserve existing vehicle records.
+  modelId String?
+
+  sortOrder  Int       @default(0)
+  lastUsedAt DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user         User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  entitlement  Entitlement?  @relation(fields: [entitlementId], references: [id], onDelete: Restrict)
+  catalogModel VehicleModel? @relation(fields: [modelId], references: [id], onDelete: SetNull)
+
+  apps VehicleApp[]
+
+  @@index([userId])
+  @@index([userId, sortOrder])
+  @@index([entitlementId])
+  @@index([modelId])
+}
+
+// ----------------------------------
+// VEHICLE APP
+// ----------------------------------
+
+model VehicleApp {
+  id            String  @id @default(uuid())
+  vehicleId     String
+  entitlementId String?
+
+  appIdentifier String
+  appName       String
+  slotIndex     Int
+  sortOrder     Int    @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  vehicle     Vehicle      @relation(fields: [vehicleId], references: [id], onDelete: Cascade)
+  entitlement Entitlement? @relation(fields: [entitlementId], references: [id], onDelete: Restrict)
+
+  @@unique([vehicleId, slotIndex])
+  @@unique([vehicleId, appIdentifier])
+  @@index([vehicleId, slotIndex])
+  @@index([entitlementId])
+}
+
+// ----------------------------------
+// VEHICLE CATALOG
+// ----------------------------------
+
+model VehicleMake {
+  id   String      @id @default(uuid())
+  name String
+  slug String
+  type VehicleType
+
+  source     String  @default("VEHICLESDB")
+  externalId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  models VehicleModel[]
+
+  @@unique([type, slug])
+  @@index([name])
+  @@index([source, externalId])
+}
+
+model VehicleModel {
+  id     String @id @default(uuid())
+  makeId String
+  name   String
+  slug   String
+
+  source     String  @default("VEHICLESDB")
+  externalId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  make     VehicleMake        @relation(fields: [makeId], references: [id], onDelete: Cascade)
+  years    VehicleModelYear[]
+  image    VehicleImage?
+  vehicles Vehicle[]
+
+  @@unique([makeId, slug])
+  @@index([makeId, name])
+  @@index([source, externalId])
+}
+
+model VehicleModelYear {
+  id      String @id @default(uuid())
+  modelId String
+  year    Int
+
+  createdAt DateTime @default(now())
+
+  model VehicleModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@unique([modelId, year])
+  @@index([year])
+}
+
+// ----------------------------------
+// VEHICLE IMAGE
+// One image per model.
+// Images can be stored in Cloudflare R2.
+// ----------------------------------
+
+model VehicleImage {
+  id      String @id @default(uuid())
+  modelId String @unique
+
+  storageKey String? @unique
+  publicUrl  String?
+
+  // Original image source
+  source        String
+  sourceUrl     String?
+  sourcePageUrl String?
+
+  // License and attribution
+  licenseName String?
+  licenseUrl  String?
+  attribution String?
+
+  status VehicleImageStatus @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  model VehicleModel @relation(fields: [modelId], references: [id], onDelete: Cascade)
+
+  @@index([status])
+}
+
+// ----------------------------------
+// BILLING PRODUCT
+// COCKPIT product definitions.
+// Examples:
+// EXTRA_VEHICLE
+// DASHBOARD_SLOT
+// PREMIUM_SUBSCRIPTION
+// ----------------------------------
+
+model BillingProduct {
+  id          String  @id @default(uuid())
+  code        String  @unique
+  name        String
+  description String?
+
+  type BillingProductType
+
+  // Optional entitlement granted by this product.
+  entitlementType EntitlementType?
+  quantity        Int              @default(1)
+
+  // Used for subscription products.
+  // Null for products without a fixed duration.
+  durationDays Int?
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  storeProducts StoreProduct[]
+
+  @@index([type, isActive])
+}
+
+// ----------------------------------
+// STORE PRODUCT
+// Maps Apple / Google product IDs
+// to COCKPIT billing products.
+// ----------------------------------
+
+model StoreProduct {
+  id               String           @id @default(uuid())
+  billingProductId String
+  provider         PurchaseProvider
+
+  // Product ID configured in App Store Connect
+  // or Google Play Console.
+  productId String
+
+  isActive Boolean @default(true)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  billingProduct BillingProduct @relation(fields: [billingProductId], references: [id], onDelete: Restrict)
+
+  purchases Purchase[]
+
+  @@unique([provider, productId])
+  @@index([billingProductId])
+}
+
+// ----------------------------------
+// PURCHASE
+// One-time purchases and subscription
+// transactions.
+// ----------------------------------
+
+model Purchase {
+  id     String  @id @default(uuid())
+  userId String?
+
+  provider PurchaseProvider
+
+  transactionId         String?
+  originalTransactionId String?
+  purchaseToken         String? @unique
+  orderId               String?
+
+  productId      String
+  storeProductId String?
+
+  status      PurchaseStatus    @default(PENDING)
+  environment StoreEnvironment?
+
+  amount   Int
+  currency String @default("USD")
+
+  purchasedAt DateTime?
+  expiresAt   DateTime?
+  revokedAt   DateTime?
+  verifiedAt  DateTime?
+
+  subscriptionId String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  storeProduct StoreProduct? @relation(fields: [storeProductId], references: [id], onDelete: SetNull)
+
+  subscription Subscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+
+  entitlements Entitlement[]
+
+  @@unique([provider, transactionId])
+  @@index([userId, createdAt])
+  @@index([originalTransactionId])
+  @@index([subscriptionId])
+  @@index([status])
+}
+
+// ----------------------------------
+// SUBSCRIPTION
+// Future Apple / Google subscriptions.
+// One subscription represents the lifecycle
+// of a recurring store subscription.
+// ----------------------------------
+
+model Subscription {
+  id                    String             @id @default(uuid())
+  userId                String?
+  provider              PurchaseProvider
+  originalTransactionId String
+  productId             String
+  status                SubscriptionStatus @default(ACTIVE)
+  currentPeriodStart    DateTime?
+  currentPeriodEnd      DateTime?
+  autoRenew             Boolean            @default(false)
+  canceledAt            DateTime?
+  cancelAtPeriodEnd     Boolean            @default(false)
+  gracePeriodEndsAt     DateTime?
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
+
+  user      User?      @relation(fields: [userId], references: [id], onDelete: SetNull)
+  purchases Purchase[]
+
+  @@unique([provider, originalTransactionId])
+  @@index([userId, status])
+  @@index([currentPeriodEnd])
+}
+
+// ----------------------------------
+// ENTITLEMENT
+// Rights granted to a user after purchase.
+// Examples:
+// EXTRA_VEHICLE
+// DASHBOARD_SLOT
+// ----------------------------------
+
+model Entitlement {
+  id         String  @id @default(uuid())
+  userId     String?
+  purchaseId String
+
+  type     EntitlementType
+  quantity Int
+
+  // Optional expiration/revocation.
+  expiresAt DateTime?
+  revokedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  purchase Purchase @relation(fields: [purchaseId], references: [id], onDelete: Restrict)
+
+  vehicles Vehicle[]
+  apps     VehicleApp[]
+
+  @@index([userId, type])
+  @@index([purchaseId])
+  @@index([expiresAt])
+}
+
+// ----------------------------------
+// STORE NOTIFICATION
+// Apple App Store Server Notifications
+// and Google Play RTDN event records.
+// Used for idempotent notification processing.
+// ----------------------------------
+
+model StoreNotification {
+  id String @id @default(uuid())
+
+  userId String?
+
+  provider PurchaseProvider
+
+  // Unique notification/event identifier
+  // supplied by the store when available.
+  eventId String
+
+  eventType String
+
+  environment StoreEnvironment?
+
+  // Store the minimum necessary event payload.
+  // Avoid saving unnecessary sensitive data.
+  payload Json
+
+  receivedAt  DateTime  @default(now())
+  processedAt DateTime?
+
+  processingError String?
+
+  user User? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, eventId])
+  @@index([provider, processedAt])
+  @@index([userId])
+}
+
+// ----------------------------------
+// REFRESH TOKEN
+// ----------------------------------
+
+model RefreshToken {
+  id     String @id @default(uuid())
+  userId String
+
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+// ----------------------------------
+// PASSWORD RESET TOKEN
+// ----------------------------------
+
+model PasswordResetToken {
+  id     String @id @default(uuid())
+  userId String
+
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([expiresAt])
+}

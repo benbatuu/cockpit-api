@@ -6,7 +6,10 @@ import {
 } from '@nestjs/common';
 
 import { Prisma } from '@prisma/client';
+import { randomUUID } from 'crypto';
+
 import { PrismaService } from '../prisma/prisma.service';
+import { SyncService } from '../sync/sync.service';
 import { CreateVehicleAppDto } from './dto/create-vehicle-app.dto';
 import { VehicleAppSlotDto } from './dto/reorder-vehicle-apps.dto';
 
@@ -14,7 +17,10 @@ import { VehicleAppSlotDto } from './dto/reorder-vehicle-apps.dto';
 export class VehicleAppsService {
   private readonly SLOT_COUNT = 6;
 
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly syncService: SyncService,
+  ) {}
 
   private async ensureVehicleOwnership(
     tx: Prisma.TransactionClient,
@@ -36,7 +42,9 @@ export class VehicleAppsService {
     return vehicle;
   }
 
-  private validateSlotIndex(slotIndex: number | undefined): asserts slotIndex is number {
+  private validateSlotIndex(
+    slotIndex: number | undefined,
+  ): asserts slotIndex is number {
     if (
       !Number.isInteger(slotIndex) ||
       slotIndex === undefined ||
@@ -69,17 +77,14 @@ export class VehicleAppsService {
     });
   }
 
-  async create(
-    userId: string,
-    vehicleId: string,
-    dto: CreateVehicleAppDto,
-  ) {
+  async create(userId: string, vehicleId: string, dto: CreateVehicleAppDto) {
     const slotIndex = dto.slotIndex;
     this.validateSlotIndex(slotIndex);
 
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          await this.syncService.lockUserStream(tx, userId);
           await this.ensureVehicleOwnership(tx, userId, vehicleId);
 
           const appIdentifier = dto.appIdentifier.trim();
@@ -135,16 +140,35 @@ export class VehicleAppsService {
             });
           }
 
-          return tx.vehicleApp.create({
+          const app = await tx.vehicleApp.create({
             data: {
+              ...(dto.id ? { id: dto.id } : {}),
               vehicleId,
               appIdentifier,
               appName,
               slotIndex,
-              sortOrder: dto.slotIndex,
+              sortOrder: slotIndex,
               entitlementId: null,
             },
           });
+
+          await this.syncService.appendChange(tx, {
+            userId,
+            operationId: randomUUID(),
+            entityType: 'vehicle_app',
+            entityId: app.id,
+            operation: 'upsert',
+            payload: {
+              id: app.id,
+              vehicleId: app.vehicleId,
+              appIdentifier: app.appIdentifier,
+              appName: app.appName,
+              slotIndex: app.slotIndex,
+              sortOrder: app.sortOrder,
+            },
+          });
+
+          return app;
         },
         {
           isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -166,53 +190,63 @@ export class VehicleAppsService {
   }
 
   async remove(userId: string, vehicleId: string, appId: string) {
-    const vehicle = await this.prisma.vehicle.findFirst({
-      where: {
-        id: vehicleId,
+    return this.prisma.$transaction(async (tx) => {
+      await this.syncService.lockUserStream(tx, userId);
+      await this.ensureVehicleOwnership(tx, userId, vehicleId);
+
+      const app = await tx.vehicleApp.findFirst({
+        where: {
+          id: appId,
+          vehicleId,
+        },
+      });
+
+      if (!app) {
+        throw new NotFoundException('Application not found');
+      }
+
+      await tx.vehicleApp.delete({
+        where: { id: appId },
+      });
+
+      await this.syncService.appendChange(tx, {
         userId,
-      },
-      select: { id: true },
+        operationId: randomUUID(),
+        entityType: 'vehicle_app',
+        entityId: appId,
+        operation: 'delete',
+        payload: {
+          id: appId,
+          vehicleId,
+          slotIndex: app.slotIndex,
+        },
+      });
+
+      return {
+        success: true,
+        message: 'Application removed successfully',
+      };
     });
-
-    if (!vehicle) {
-      throw new NotFoundException('Vehicle not found');
-    }
-
-    const result = await this.prisma.vehicleApp.deleteMany({
-      where: {
-        id: appId,
-        vehicleId,
-      },
-    });
-
-    if (result.count === 0) {
-      throw new NotFoundException('Application not found');
-    }
-
-    return {
-      success: true,
-      message: 'Application removed successfully',
-    };
   }
 
-  async reorder(
-    userId: string,
-    vehicleId: string,
-    slots: VehicleAppSlotDto[],
-  ) {
+  async reorder(userId: string, vehicleId: string, slots: VehicleAppSlotDto[]) {
     if (!Array.isArray(slots) || slots.length === 0) {
       throw new BadRequestException('Slot assignments cannot be empty');
     }
 
     if (slots.length > this.SLOT_COUNT) {
-      throw new BadRequestException('A vehicle can have at most six applications');
+      throw new BadRequestException(
+        'A vehicle can have at most six applications',
+      );
     }
 
     const appIds = slots.map((item) => item.appId);
     const slotIndexes = slots.map((item) => item.slotIndex);
 
     if (new Set(appIds).size !== appIds.length) {
-      throw new BadRequestException('Duplicate application IDs are not allowed');
+      throw new BadRequestException(
+        'Duplicate application IDs are not allowed',
+      );
     }
 
     if (new Set(slotIndexes).size !== slotIndexes.length) {
@@ -225,6 +259,7 @@ export class VehicleAppsService {
 
     return this.prisma.$transaction(
       async (tx) => {
+        await this.syncService.lockUserStream(tx, userId);
         await this.ensureVehicleOwnership(tx, userId, vehicleId);
 
         const existingApps = await tx.vehicleApp.findMany({
@@ -243,8 +278,6 @@ export class VehicleAppsService {
           );
         }
 
-        // First move all records to temporary negative indexes.
-        // This avoids unique(vehicleId, slotIndex) collisions when swapping.
         for (let index = 0; index < slots.length; index++) {
           await tx.vehicleApp.update({
             where: { id: slots[index].appId },
@@ -255,7 +288,6 @@ export class VehicleAppsService {
           });
         }
 
-        // Then apply the requested final slot positions.
         for (const item of slots) {
           await tx.vehicleApp.update({
             where: { id: item.appId },
@@ -266,10 +298,27 @@ export class VehicleAppsService {
           });
         }
 
-        return tx.vehicleApp.findMany({
+        const apps = await tx.vehicleApp.findMany({
           where: { vehicleId },
           orderBy: [{ slotIndex: 'asc' }, { createdAt: 'asc' }],
         });
+
+        await this.syncService.appendChange(tx, {
+          userId,
+          operationId: randomUUID(),
+          entityType: 'vehicle_app',
+          entityId: vehicleId,
+          operation: 'reorder',
+          payload: {
+            vehicleId,
+            slots: slots.map((item) => ({
+              appId: item.appId,
+              slotIndex: item.slotIndex,
+            })),
+          },
+        });
+
+        return apps;
       },
       {
         isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
@@ -286,6 +335,7 @@ export class VehicleAppsService {
     try {
       return await this.prisma.$transaction(
         async (tx) => {
+          await this.syncService.lockUserStream(tx, userId);
           await this.ensureVehicleOwnership(tx, userId, vehicleId);
 
           const currentApp = await tx.vehicleApp.findFirst({
@@ -323,14 +373,31 @@ export class VehicleAppsService {
             });
           }
 
-          // slotIndex is intentionally not changed.
-          return tx.vehicleApp.update({
+          const updatedApp = await tx.vehicleApp.update({
             where: { id: appId },
             data: {
               appIdentifier,
               appName,
             },
           });
+
+          await this.syncService.appendChange(tx, {
+            userId,
+            operationId: randomUUID(),
+            entityType: 'vehicle_app',
+            entityId: updatedApp.id,
+            operation: 'upsert',
+            payload: {
+              id: updatedApp.id,
+              vehicleId: updatedApp.vehicleId,
+              appIdentifier: updatedApp.appIdentifier,
+              appName: updatedApp.appName,
+              slotIndex: updatedApp.slotIndex,
+              sortOrder: updatedApp.sortOrder,
+            },
+          });
+
+          return updatedApp;
         },
         {
           isolationLevel: Prisma.TransactionIsolationLevel.Serializable,

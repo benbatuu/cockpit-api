@@ -7,6 +7,7 @@ import { VehiclesModule } from './vehicles/vehicles.module';
 import { VehicleAppsModule } from './vehicle-apps/vehicle-apps.module';
 import { VehicleCatalogModule } from './vehicle-catalog/vehicle-catalog.module';
 import { VehicleImagesModule } from './vehicle-images/vehicle-images.module';
+import { SyncModule } from './sync/sync.module';
 
 @Module({
   imports: [
@@ -19,6 +20,7 @@ import { VehicleImagesModule } from './vehicle-images/vehicle-images.module';
     VehicleAppsModule,
     VehicleCatalogModule,
     VehicleImagesModule,
+    SyncModule,
   ],
 })
 export class AppModule {}

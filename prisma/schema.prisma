@@ -64,6 +64,63 @@ enum VehicleImageStatus {
 }
 
 // ----------------------------------
+// SYNC OPERATION
+// Client operations received by the server.
+// Provides idempotency for offline synchronization.
+// ----------------------------------
+
+model SyncOperation {
+  id          String @id @default(uuid())
+  userId      String
+  operationId String
+
+  entityType String
+  entityId   String
+  operation  String
+
+  payload Json
+  result  Json?
+
+  createdAt   DateTime  @default(now())
+  processedAt DateTime?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, operationId])
+  @@index([userId, createdAt])
+  @@index([userId, entityType, entityId])
+}
+
+// ----------------------------------
+// SYNC CHANGE
+// Server-side change log.
+// Cursor is globally increasing and transported as a string.
+// ----------------------------------
+
+model SyncChange {
+  cursor BigInt @id @default(autoincrement())
+
+  userId      String
+  operationId String
+  changeIndex Int @default(0)
+
+  entityType String
+  entityId   String
+  operation  String
+
+  payload Json
+
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, operationId, changeIndex])
+  @@index([userId, cursor])
+  @@index([userId, entityType, entityId])
+}
+
+
+// ----------------------------------
 // USER
 // ----------------------------------
 
@@ -83,6 +140,8 @@ model User {
   refreshTokens       RefreshToken[]
   passwordResetTokens PasswordResetToken[]
   storeNotifications  StoreNotification[]
+  syncOperations      SyncOperation[]
+  syncChanges         SyncChange[]
 }
 
 // ----------------------------------
